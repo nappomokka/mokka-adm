@@ -1,6 +1,8 @@
 // Inteligência artificial (Claude, da Anthropic): assistente com os dados da empresa e cotação mágica.
 //   GET  /api/ai?action=status | catalogs | catalog&id=
 //   POST /api/ai?action=chat | catalog-upload | catalog-delete | catalog-delete-all | compare | quote-orders
+//        product-read (foto do produto) | registry-read (produtos e fornecedores de nota, planilha ou texto)
+//        entry-read (receita ou despesa pela foto)
 import { getContext } from "./_lib/auth.js";
 import { assistantTools, runTool, systemPrompt } from "./_lib/assistant.js";
 import { owned } from "./_lib/biz.js";
@@ -8,7 +10,8 @@ import { aiConfigured, aiModel, claude, textOf } from "./_lib/claude.js";
 import { audit, one, query, tx } from "./_lib/db.js";
 import { HttpError, isUuid, json, notFoundAction, readJson, requireUuid, route } from "./_lib/http.js";
 import { compareList, extractCatalog } from "./_lib/quote.js";
-import { addDays, isIsoDate, round2, round4, UNITS } from "../src/shared.js";
+import { extractRegistry, identifyProduct, readEntry } from "./_lib/readers.js";
+import { addDays, isIsoDate, onlyDigits, round2, round4, UNITS } from "../src/shared.js";
 
 const MAX_FILE = 4 * 1024 * 1024;
 
@@ -81,6 +84,77 @@ async function currentOffers(ctx) {
       };
     }),
   ];
+}
+
+/** Arquivo enviado (PDF ou imagem) e/ou texto colado → fonte para a IA. */
+async function readUpload(form, { allowText = true } = {}) {
+  const text = allowText ? String(form.get("text") ?? "").trim() : "";
+  const file = form.get("file");
+  let source = null;
+  let stored = null;
+  let fileName = null;
+  if (file && typeof file !== "string" && file.size > 0) {
+    if (file.size > MAX_FILE) throw new HttpError(400, "Arquivo grande demais: até 4 MB.");
+    const data = Buffer.from(await file.arrayBuffer());
+    fileName = String(file.name ?? "arquivo").slice(0, 120);
+    const pdf = data.subarray(0, 5).toString("ascii") === "%PDF-";
+    const png = data[0] === 0x89 && data[1] === 0x50;
+    const jpg = data[0] === 0xff && data[1] === 0xd8;
+    const webp = data.toString("ascii", 0, 4) === "RIFF" && data.toString("ascii", 8, 12) === "WEBP";
+    const mimeType = pdf ? "application/pdf" : png ? "image/png" : jpg ? "image/jpeg" : webp ? "image/webp" : null;
+    if (!mimeType) throw new HttpError(400, "Formato não suportado. Use foto (JPG, PNG), PDF, planilha (XLSX, CSV) ou cole o texto.");
+    stored = { data, mimeType };
+    source = pdf ? { pdf: data } : { image: { data, mimeType } };
+    if (text) source.text = text;
+  } else if (text) {
+    source = { text };
+  }
+  if (source) source.fileName = String(form.get("name") ?? "").trim().slice(0, 120) || fileName;
+  return { source, stored };
+}
+
+/** Confere o que já existe: fornecedor pelo CNPJ ou nome; produto pelo código de barras, código no fornecedor ou nome. */
+async function matchRegistry(ctx, data) {
+  const sups = await query("select id, trade_name, legal_name, document from suppliers where company_id = $1", [ctx.companyId]);
+  const suppliers = data.suppliers.map((s, i) => {
+    const doc = onlyDigits(s.document ?? "");
+    const key = fold(s.name);
+    const m =
+      (doc && sups.rows.find((x) => onlyDigits(x.document ?? "") === doc)) ||
+      (key.length >= 3 && sups.rows.find((x) => [x.trade_name, x.legal_name].some((n) => n && fold(n) === key))) ||
+      null;
+    return { ...s, ref: s.ref || `f${i + 1}`, existingId: m?.id ?? null, existingName: m?.trade_name ?? null };
+  });
+  const prods = await query("select id, name from products where company_id = $1", [ctx.companyId]);
+  const byName = new Map(prods.rows.map((x) => [fold(x.name), x]));
+  const codes = data.products.map((p) => p.barcode).filter(Boolean);
+  const bc = codes.length
+    ? await query("select b.code, p.id, p.name from product_barcodes b join products p on p.id = b.product_id where b.company_id = $1 and b.code = any($2::text[])", [ctx.companyId, codes])
+    : { rows: [] };
+  const byCode = new Map(bc.rows.map((x) => [x.code, x]));
+  const supCodes = await query(
+    "select sp.supplier_id, sp.supplier_code, p.id, p.name from supplier_products sp join products p on p.id = sp.product_id where sp.company_id = $1 and sp.supplier_code is not null",
+    [ctx.companyId],
+  );
+  const products = data.products.map((p) => {
+    const sup = suppliers.find((s) => s.ref && s.ref === p.supplierRef);
+    const m =
+      (p.barcode && byCode.get(p.barcode)) ||
+      (sup?.existingId && p.supplierCode && supCodes.rows.find((x) => x.supplier_id === sup.existingId && x.supplier_code === p.supplierCode)) ||
+      byName.get(fold(p.name)) ||
+      null;
+    return { ...p, existingId: m?.id ?? null, existingName: m?.name ?? null };
+  });
+  return { suppliers, products };
+}
+
+function requireAi() {
+  if (!aiConfigured()) throw new HttpError(503, "A leitura com IA ainda não foi ligada: falta configurar ANTHROPIC_API_KEY na Vercel.");
+}
+
+async function productCategories(companyId) {
+  const r = await query("select id, name from categories where company_id = $1 and kind = 'produto' and is_active order by sort_order, name", [companyId]);
+  return r.rows;
 }
 
 export const { GET, POST } = route({
@@ -190,6 +264,70 @@ export const { GET, POST } = route({
         return c.id;
       });
       return json({ ok: true, id: res, count: extracted.items.length, supplier: supplier.trade_name, linked: Boolean(supplier.id), message: `Catálogo de ${supplier.trade_name} lido: ${extracted.items.length} produtos com preço.` });
+    }
+
+    if (action === "product-read") {
+      const ctx = await getContext(request, "produtos", "write");
+      requireAi();
+      const { source } = await readUpload(await request.formData(), { allowText: false });
+      if (!source?.image) throw new HttpError(400, "Envie uma foto (JPG, PNG ou WEBP) do produto.");
+      const product = await identifyProduct(source.image, await productCategories(ctx.companyId));
+      let existing = null;
+      if (product.barcode) {
+        existing = await one(
+          "select p.id, p.name from product_barcodes b join products p on p.id = b.product_id where b.company_id = $1 and b.code = $2",
+          [ctx.companyId, product.barcode],
+        );
+      }
+      if (!existing) {
+        const all = await query("select id, name from products where company_id = $1 and status = 'ativo'", [ctx.companyId]);
+        const key = fold(product.name);
+        existing = all.rows.find((x) => fold(x.name) === key) ?? null;
+      }
+      return json({ product, existing });
+    }
+
+    if (action === "registry-read") {
+      const ctx = await getContext(request, "produtos", "write");
+      requireAi();
+      const { source } = await readUpload(await request.formData());
+      if (!source) throw new HttpError(400, "Envie a nota, a planilha ou cole o texto com os produtos.");
+      const data = await extractRegistry(source, await productCategories(ctx.companyId));
+      return json(await matchRegistry(ctx, data));
+    }
+
+    if (action === "registry-match") {
+      // Nota em XML (lida no navegador, sem IA): só confere o que já está cadastrado.
+      const ctx = await getContext(request, "produtos", "write");
+      const body = await readJson(request);
+      const suppliers = (Array.isArray(body.suppliers) ? body.suppliers : []).slice(0, 300);
+      const products = (Array.isArray(body.products) ? body.products : []).slice(0, 2000);
+      return json(await matchRegistry(ctx, { suppliers, products }));
+    }
+
+    if (action === "entry-read") {
+      const ctx = await getContext(request, "financeiro", "write");
+      requireAi();
+      const { source } = await readUpload(await request.formData(), { allowText: false });
+      if (!source) throw new HttpError(400, "Envie a foto ou o PDF do documento.");
+      const company = await one("select trade_name as name, document from companies where id = $1", [ctx.companyId]);
+      const cats = await query("select id, name, kind from categories where company_id = $1 and kind in ('receita','despesa') and is_active order by sort_order, name", [ctx.companyId]);
+      const entry = await readEntry(source, cats.rows, company ?? { name: "a empresa" });
+      // Fornecedor (despesa): pelo CNPJ ou pelo nome.
+      let supplier = null;
+      if (entry.counterpartyDocument) {
+        supplier = await one("select id, trade_name as name from suppliers where company_id = $1 and regexp_replace(coalesce(document, ''), '\\D', '', 'g') = $2 limit 1", [
+          ctx.companyId,
+          entry.counterpartyDocument,
+        ]);
+      }
+      if (!supplier && entry.counterparty) {
+        const key = fold(entry.counterparty);
+        const all = await query("select id, trade_name, legal_name from suppliers where company_id = $1 and status <> 'bloqueado'", [ctx.companyId]);
+        const m = key.length >= 3 ? all.rows.find((x) => [x.trade_name, x.legal_name].some((n) => n && (fold(n) === key || fold(n).includes(key) || key.includes(fold(n))))) : null;
+        if (m) supplier = { id: m.id, name: m.trade_name };
+      }
+      return json({ entry, supplier });
     }
 
     const body = await readJson(request);

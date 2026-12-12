@@ -2,6 +2,7 @@
 //   GET  /api/catalog?action=options | suppliers | supplier | products | product | lookup | search | gtin | categories
 //   POST /api/catalog?action=supplier-save | supplier-status | supplier-delete | product-save | product-status | product-image
 //                            | barcode-generate | barcode-generate-missing | barcode-link | category-save | category-set-active
+//                            | bulk-import (produtos e fornecedores lidos de nota, planilha, texto ou XML)
 import { getContext } from "./_lib/auth.js";
 import {
   addDays,
@@ -580,6 +581,108 @@ export const { GET, POST } = route({
     }
 
     const body = await readJson(request);
+
+    if (action === "bulk-import") {
+      const ctx = await getContext(request, "produtos", "write");
+      if (!can(ctx.role, "fornecedores", "write") && (body.suppliers ?? []).some((x) => x?.action === "novo")) {
+        throw new HttpError(403, "Seu perfil não pode cadastrar fornecedores.");
+      }
+      const txt = (v, max) => (typeof v === "string" && v.trim() ? v.replace(/\s+/g, " ").trim().slice(0, max) : null);
+      const num = (v) => {
+        const n = typeof v === "number" ? v : Number(String(v ?? "").replace(/\./g, "").replace(",", "."));
+        return Number.isFinite(n) && n > 0 ? n : null;
+      };
+      const supIn = (Array.isArray(body.suppliers) ? body.suppliers : []).slice(0, 300);
+      const prodIn = (Array.isArray(body.products) ? body.products : []).slice(0, 2000);
+      const result = await tx(async (db) => {
+        const out = { fornecedores: 0, produtos: 0, vinculados: 0, codigos: 0, codigosRepetidos: 0 };
+        const supByRef = new Map();
+        for (const x of supIn) {
+          if (!x || x.action === "ignorar") continue;
+          if (x.action === "existente" && x.existingId) {
+            await owned(db, "suppliers", requireUuid(x.existingId, "Fornecedor"), ctx.companyId, "Fornecedor");
+            supByRef.set(String(x.ref), x.existingId);
+            continue;
+          }
+          const name = txt(x.name, 120);
+          if (!name) continue;
+          const doc = onlyDigits(x.document ?? "");
+          const document = (doc.length === 14 && isValidCnpj(doc)) || (doc.length === 11 && isValidCpf(doc)) ? doc : null;
+          const dup = document ? await db.one("select id from suppliers where company_id = $1 and document = $2", [ctx.companyId, document]) : null;
+          if (dup) {
+            supByRef.set(String(x.ref), dup.id);
+            continue;
+          }
+          const r = await db.one(
+            `insert into suppliers (company_id, trade_name, legal_name, document, phone, email, contact_name, city, state, notes)
+             values ($1,$2,$3,$4,$5,$6,$7,$8,$9,'Cadastrado pela importação de produtos e fornecedores.') returning id`,
+            [ctx.companyId, name, txt(x.legalName, 160), document, txt(x.phone, 40), txt(x.email, 120)?.toLowerCase() ?? null, txt(x.contactName, 80), txt(x.city, 80), txt(x.state, 2)?.toUpperCase() ?? null],
+          );
+          supByRef.set(String(x.ref), r.id);
+          out.fornecedores++;
+        }
+        const cats = new Set((await db.query("select id from categories where company_id = $1 and kind = 'produto'", [ctx.companyId])).rows.map((c) => c.id));
+        for (const x of prodIn) {
+          if (!x || x.action === "ignorar") continue;
+          let productId = null;
+          if (x.action === "vincular" && x.existingId) {
+            productId = (await owned(db, "products", requireUuid(x.existingId, "Produto"), ctx.companyId, "Produto")).id;
+            out.vinculados++;
+          } else {
+            const name = txt(x.name, 160);
+            if (!name) continue;
+            const unit = UNITS[x.unit] ? x.unit : "un";
+            const purchaseUnit = UNITS[x.purchaseUnit] && x.purchaseUnit !== unit ? x.purchaseUnit : null;
+            const r = await db.one(
+              `insert into products (company_id, name, type, unit, purchase_unit, conversion_factor, brand, category_id, sale_price, last_cost, description)
+               values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning id`,
+              [
+                ctx.companyId,
+                name,
+                PRODUCT_TYPES[x.type] ? x.type : "insumo",
+                unit,
+                purchaseUnit,
+                purchaseUnit ? (num(x.conversionFactor) ?? 1) : 1,
+                txt(x.brand, 80),
+                cats.has(x.categoryId) ? x.categoryId : null,
+                num(x.salePrice),
+                num(x.purchasePrice) ? num(x.purchasePrice) / (purchaseUnit ? (num(x.conversionFactor) ?? 1) : 1) : null,
+                "Cadastrado pela importação de produtos.",
+              ],
+            );
+            productId = r.id;
+            out.produtos++;
+          }
+          const code = onlyDigits(x.barcode ?? "");
+          if ([8, 12, 13, 14].includes(code.length)) {
+            const r = await db.query(
+              "insert into product_barcodes (company_id, product_id, code, factor, label) values ($1,$2,$3,1,'Unidade') on conflict (company_id, code) do nothing",
+              [ctx.companyId, productId, code],
+            );
+            if (r.rowCount) out.codigos++;
+            else out.codigosRepetidos++;
+          }
+          const supplierId = x.supplierRef ? supByRef.get(String(x.supplierRef)) : null;
+          if (supplierId) {
+            await db.query(
+              `insert into supplier_products (company_id, supplier_id, product_id, supplier_code, last_price)
+               values ($1,$2,$3,$4,$5)
+               on conflict (supplier_id, product_id) do update set supplier_code = coalesce(excluded.supplier_code, supplier_products.supplier_code),
+                 last_price = coalesce(excluded.last_price, supplier_products.last_price)`,
+              [ctx.companyId, supplierId, productId, txt(x.supplierCode, 40), num(x.purchasePrice)],
+            );
+          }
+        }
+        await audit(db, ctx, "import", "catalog", null, out);
+        return out;
+      });
+      const parts = [];
+      if (result.produtos) parts.push(`${result.produtos} ${result.produtos === 1 ? "produto cadastrado" : "produtos cadastrados"}`);
+      if (result.vinculados) parts.push(`${result.vinculados} ${result.vinculados === 1 ? "produto atualizado" : "produtos atualizados"}`);
+      if (result.fornecedores) parts.push(`${result.fornecedores} ${result.fornecedores === 1 ? "fornecedor cadastrado" : "fornecedores cadastrados"}`);
+      if (result.codigosRepetidos) parts.push(`${result.codigosRepetidos} ${result.codigosRepetidos === 1 ? "código de barras já era" : "códigos de barras já eram"} de outro produto`);
+      return json({ ok: true, ...result, message: parts.length ? `${parts.join(", ")}.` : "Nada foi importado." });
+    }
 
     if (action === "supplier-save") {
       const ctx = await getContext(request, "fornecedores", "write");

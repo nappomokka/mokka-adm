@@ -1,5 +1,6 @@
 // Fornecedores: lista, cadastro e página individual.
 import AddRounded from "@mui/icons-material/AddRounded";
+import FileUploadOutlined from "@mui/icons-material/FileUploadOutlined";
 import EditRounded from "@mui/icons-material/EditRounded";
 import LocalShippingRounded from "@mui/icons-material/LocalShippingRounded";
 import SearchRounded from "@mui/icons-material/SearchRounded";
@@ -96,9 +97,16 @@ function SupplierList() {
         subtitle="Cadastro, dias de pedido e entrega, condições e histórico de compras."
         actions={
           canEdit && (
-            <Button variant="contained" startIcon={<AddRounded />} component={Link} to="/fornecedores/novo">
-              Novo fornecedor
-            </Button>
+            <>
+              {can(me.role, "produtos", "write") && (
+                <Button variant="outlined" startIcon={<FileUploadOutlined />} component={Link} to="/produtos/importar?voltar=/fornecedores">
+                  Importar
+                </Button>
+              )}
+              <Button variant="contained" startIcon={<AddRounded />} component={Link} to="/fornecedores/novo">
+                Novo fornecedor
+              </Button>
+            </>
           )
         }
       />

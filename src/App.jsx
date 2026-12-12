@@ -822,6 +822,7 @@ function useSearchResults(query, role) {
     if (can(role, "empresa", "write")) list.push({ label: "Aparência", href: "/configuracoes/aparencia", hint: "Logo e cores", kind: "Página" });
     if (can(role, "estoque", "write")) list.push({ label: "Leitor de código", href: "/estoque/leitor", hint: "Estoque", kind: "Página" });
     if (can(role, "financeiro")) list.push({ label: "Fluxo de caixa", href: "/financeiro?aba=fluxo", hint: "Financeiro", kind: "Página" });
+    if (can(role, "produtos", "write")) list.push({ label: "Importar produtos e fornecedores", href: "/produtos/importar", hint: "Nota, planilha ou texto", kind: "Página" });
     list.push({ label: "Meu perfil", href: "/perfil", hint: "Foto, senha, tema e sessões", kind: "Página" });
     return list;
   }, [role]);

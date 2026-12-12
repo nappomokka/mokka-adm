@@ -1,5 +1,9 @@
 // Produtos: lista, cadastro (códigos de barras, fornecedores, unidades) e página do produto.
 import AddRounded from "@mui/icons-material/AddRounded";
+import AutoAwesomeRounded from "@mui/icons-material/AutoAwesomeRounded";
+import FileUploadOutlined from "@mui/icons-material/FileUploadOutlined";
+import PhotoCameraRounded from "@mui/icons-material/PhotoCameraRounded";
+import QrCodeScannerRounded from "@mui/icons-material/QrCodeScannerRounded";
 import CallMadeRounded from "@mui/icons-material/CallMadeRounded";
 import CallReceivedRounded from "@mui/icons-material/CallReceivedRounded";
 import CloseRounded from "@mui/icons-material/CloseRounded";
@@ -23,9 +27,11 @@ import Tab from "@mui/material/Tab";
 import Tabs from "@mui/material/Tabs";
 import TextField from "@mui/material/TextField";
 import Typography from "@mui/material/Typography";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, Route, Routes, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { aiRead, BarcodeDialog, ReadingDialog, useAiStatus } from "./AiRead";
 import { Labels } from "./Labels";
+import { RegistryImport } from "./RegistryImport";
 import { NotesPanel } from "./Notes";
 import { api } from "./api";
 import { useSession } from "./App";
@@ -53,6 +59,7 @@ import {
   qtyInput,
   reloadOptions,
   Section,
+  shrink,
   Stat,
   StatGrid,
   SubmitButton,
@@ -84,8 +91,23 @@ function ProductList() {
   const [status, setStatus] = useState("ativo");
   const { data, error } = useApi(`/api/catalog?action=products&${new URLSearchParams({ q, categoria: category, tipo: type, alerta: alert, status })}`);
   const canEdit = can(me.role, "produtos", "write");
+  const [scan, setScan] = useState(false);
+  const toast = useToast();
+  // Código lido: abre o produto se já existe; senão, vai para o cadastro com o código e a busca nas bases públicas.
+  async function onCode(code) {
+    try {
+      const g = await api(`/api/catalog?action=gtin&code=${encodeURIComponent(code)}`);
+      setScan(false);
+      if (g.source === "cadastro") return navigate(`/produtos/${g.productId}`);
+      if (!canEdit) return toast({ message: `O código ${code} não está cadastrado.`, severity: "info" });
+      navigate(`/produtos/novo?${new URLSearchParams({ codigo: code, ...(g.found ? { nome: g.name ?? "", marca: g.brand ?? "" } : {}) })}`);
+    } catch (e) {
+      toast({ message: e.message, severity: "error" });
+    }
+  }
   return (
     <>
+      <BarcodeDialog open={scan} onClose={() => setScan(false)} onCode={onCode} title="Ler código do produto" />
       <PageHeader
         title="Produtos"
         subtitle="Produtos de revenda, insumos e materiais de consumo, com códigos, fornecedores e custos."
@@ -93,6 +115,14 @@ function ProductList() {
           <>
             <Button variant="outlined" startIcon={<QrCode2Rounded />} component={Link} to="/produtos/etiquetas">
               Etiquetas
+            </Button>
+            {canEdit && (
+              <Button variant="outlined" startIcon={<FileUploadOutlined />} component={Link} to="/produtos/importar">
+                Importar
+              </Button>
+            )}
+            <Button variant="outlined" startIcon={<QrCodeScannerRounded />} onClick={() => setScan(true)}>
+              Ler código
             </Button>
             {canEdit && (
               <Button variant="contained" startIcon={<AddRounded />} component={Link} to="/produtos/novo">
@@ -235,6 +265,13 @@ function ProductForm({ initial }) {
   const [errors, setErrors] = useState({});
   const [error, setError] = useState(null);
   const [pending, setPending] = useState(false);
+  const [scan, setScan] = useState(false);
+  const [reading, setReading] = useState(false);
+  const [photo, setPhoto] = useState(null); // { file, url } da foto lida pela IA: vira a foto do produto ao salvar
+  const [aiNote, setAiNote] = useState(null);
+  const [existing, setExisting] = useState(null);
+  const photoInput = useRef(null);
+  const ai = useAiStatus();
   const set = (k) => (e) => setV((x) => ({ ...x, [k]: e?.target ? (e.target.type === "checkbox" ? e.target.checked : e.target.value) : e }));
   const err = (k) => ({ error: Boolean(errors[k]), helperText: errors[k] });
   const hasPurchaseUnit = v.purchaseUnit && v.purchaseUnit !== v.unit;
@@ -278,13 +315,71 @@ function ProductForm({ initial }) {
     try {
       const g = await api(`/api/catalog?action=gtin&code=${encodeURIComponent(code)}`);
       if (!g.found) return toast({ message: "Não encontrei este código nas bases públicas. Preencha à mão.", severity: "info" });
-      if (g.source === "cadastro") return toast({ message: `Este código já é do produto ${g.name}.`, severity: "warning" });
+      if (g.source === "cadastro") {
+        if (!initial?.id) setExisting({ id: g.productId, name: g.name });
+        return toast({ message: `Este código já é do produto ${g.name}.`, severity: "warning" });
+      }
       setV((x) => ({ ...x, name: x.name || g.name, brand: x.brand || g.brand || "" }));
       toast({ message: `Dados encontrados (${g.source}): ${g.name}` });
     } catch (e) {
       toast({ message: e.message, severity: "error" });
     }
   }
+
+  const addBarcode = (code) =>
+    setV((x) => (x.barcodes.some((b) => b.code === code) ? x : { ...x, barcodes: [...x.barcodes.filter((b) => b.code), { code, factor: "1", label: "Unidade" }] }));
+
+  // Leitor de código: coloca o código no cadastro e busca nome e marca nas bases públicas.
+  async function onScan(code) {
+    setScan(false);
+    addBarcode(code);
+    if (/^\d{8,14}$/.test(code) && !code.startsWith("2")) await fillFromCode(code);
+  }
+
+  // Foto do produto: a IA identifica e preenche o formulário.
+  async function readPhoto(file) {
+    setReading(true);
+    setExisting(null);
+    try {
+      const r = await aiRead("/api/ai?action=product-read", { file });
+      const p = r.product;
+      setV((x) => ({
+        ...x,
+        name: p.name ?? x.name,
+        brand: p.brand ?? x.brand,
+        type: p.type ?? x.type,
+        unit: p.unit ?? x.unit,
+        purchaseUnit: p.purchaseUnit ?? "",
+        conversionFactor: qtyInput(p.conversionFactor ?? 1),
+        categoryId: p.categoryId ?? x.categoryId,
+        description: p.description ?? x.description,
+        barcodes: p.barcode && !x.barcodes.some((b) => b.code === p.barcode) ? [...x.barcodes.filter((b) => b.code), { code: p.barcode, factor: "1", label: "Unidade" }] : x.barcodes,
+      }));
+      if (photo?.url) URL.revokeObjectURL(photo.url);
+      setPhoto({ file, url: URL.createObjectURL(file) });
+      setAiNote(
+        p.confidence === "baixa"
+          ? "A IA identificou o produto com pouca certeza. Confira nome, unidade e categoria."
+          : "Preenchido pela IA a partir da foto. Confira antes de salvar; a foto vira a imagem do produto.",
+      );
+      if (r.existing) setExisting(r.existing);
+      setErrors({});
+    } catch (e) {
+      toast({ message: e.message, severity: "error" });
+    } finally {
+      setReading(false);
+    }
+  }
+
+  // Veio da lista com ?codigo=: busca os dados do código uma vez ao abrir.
+  const autoLooked = useRef(false);
+  useEffect(() => {
+    const code = params.get("codigo");
+    if (initial?.id || autoLooked.current || !code || params.get("nome")) return;
+    autoLooked.current = true;
+    if (/^\d{8,14}$/.test(code) && !code.startsWith("2")) fillFromCode(code);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   async function submit(e) {
     e.preventDefault();
@@ -293,6 +388,15 @@ function ProductForm({ initial }) {
     try {
       const res = await api("/api/catalog?action=product-save", { body: { ...v, id: initial?.id } });
       toast({ message: res.message });
+      if (photo?.file && res.id) {
+        try {
+          const form = new FormData();
+          form.set("file", await shrink(photo.file, 512));
+          await api(`/api/catalog?action=product-image&id=${res.id}`, { form });
+        } catch {
+          /* a foto é um extra: o produto já foi salvo */
+        }
+      }
       reloadOptions();
       const back = params.get("voltar");
       navigate(back && back.startsWith("/") ? back : `/produtos/${res.id}`, { replace: true });
@@ -309,6 +413,72 @@ function ProductForm({ initial }) {
       <Stack spacing={2}>
         {error && <Alert severity="error">{error}</Alert>}
         {!initial?.id && <DemoFill onFill={fillDemo} />}
+        {!initial?.id && (
+          <Card sx={{ p: { xs: 2.25, sm: 3 } }}>
+            <Stack direction={{ xs: "column", md: "row" }} spacing={2} sx={{ alignItems: { md: "center" }, justifyContent: "space-between" }}>
+              <Stack direction="row" spacing={2} sx={{ alignItems: "center", minWidth: 0 }}>
+                {photo?.url ? (
+                  <Box component="img" src={photo.url} alt="Foto lida" sx={{ width: 56, height: 56, objectFit: "cover", borderRadius: "10px", border: 1, borderColor: "divider", flexShrink: 0 }} />
+                ) : (
+                  <Avatar sx={{ width: 56, height: 56, bgcolor: "action.hover", color: "primary.main", flexShrink: 0 }}>
+                    <AutoAwesomeRounded />
+                  </Avatar>
+                )}
+                <Box sx={{ minWidth: 0 }}>
+                  <Typography variant="h3" component="h2">
+                    Cadastro rápido
+                  </Typography>
+                  <Typography variant="body2" color="text.secondary">
+                    Leia o código de barras ou tire uma foto do produto: a IA identifica e preenche o cadastro.
+                  </Typography>
+                </Box>
+              </Stack>
+              <Box sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", sm: "auto auto" }, gap: 1.5, flexShrink: 0 }}>
+                <Button variant="outlined" startIcon={<QrCodeScannerRounded />} onClick={() => setScan(true)}>
+                  Ler código de barras
+                </Button>
+                <Button
+                  variant="contained"
+                  startIcon={<PhotoCameraRounded />}
+                  disabled={reading}
+                  onClick={() => {
+                    if (ai === false) return toast({ message: "A leitura com IA ainda não foi ligada: falta configurar ANTHROPIC_API_KEY na Vercel.", severity: "warning" });
+                    photoInput.current?.click();
+                  }}
+                >
+                  Foto do produto
+                </Button>
+              </Box>
+            </Stack>
+            <input
+              ref={photoInput}
+              type="file"
+              hidden
+              accept="image/*"
+              capture="environment"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                e.target.value = "";
+                if (f) readPhoto(f);
+              }}
+            />
+          </Card>
+        )}
+        {existing && (
+          <Alert
+            severity="warning"
+            action={
+              <Button color="inherit" size="small" component={Link} to={`/produtos/${existing.id}`}>
+                Abrir
+              </Button>
+            }
+          >
+            Parece que este produto já está cadastrado: {existing.name}.
+          </Alert>
+        )}
+        {aiNote && <Alert severity="info">{aiNote}</Alert>}
+        <BarcodeDialog open={scan} onClose={() => setScan(false)} onCode={onScan} />
+        <ReadingDialog open={reading} text="Identificando o produto…" />
         <FormSection title="Identificação">
           <FieldGrid columns={3}>
             <TextField label="Nome" required autoFocus value={v.name} onChange={set("name")} {...err("name")} />
@@ -720,6 +890,7 @@ export function Products() {
       <Route index element={<ProductList />} />
       <Route path="novo" element={canEdit ? <ProductForm /> : <NoAccess />} />
       <Route path="etiquetas" element={<Labels />} />
+      <Route path="importar" element={canEdit ? <RegistryImport /> : <NoAccess />} />
       <Route path=":id" element={<ProductDetail />} />
       <Route path=":id/editar" element={canEdit ? <EditProduct /> : <NoAccess />} />
     </Routes>

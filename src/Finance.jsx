@@ -30,7 +30,8 @@ import ToggleButton from "@mui/material/ToggleButton";
 import ToggleButtonGroup from "@mui/material/ToggleButtonGroup";
 import Typography from "@mui/material/Typography";
 import { useMemo, useState } from "react";
-import { Link, Route, Routes, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { Link, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { PhotoEntryButton } from "./AiRead";
 import { NotesPanel, SpecialStar } from "./Notes";
 import { TaskButton } from "./Tasks";
 import { Bar, CartesianGrid, ComposedChart, Legend, Line, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
@@ -238,8 +239,11 @@ function EntryForm({ initial }) {
   const toast = useToast();
   const options = useOptions();
   const [params] = useSearchParams();
+  const location = useLocation();
   const editing = Boolean(initial?.id);
   const today = me.today;
+  // Vindo de "Lançar por foto": dados lidos pela IA e a foto, que vira anexo ao salvar.
+  const [photo, setPhoto] = useState(() => (!editing && location.state?.prefill ? { prefill: location.state.prefill, file: location.state.file ?? null } : null));
   const [v, setV] = useState(() => ({
     kind: initial?.kind ?? (params.get("tipo") === "receita" ? "receita" : "despesa"),
     description: initial?.description ?? "",
@@ -262,6 +266,7 @@ function EntryForm({ initial }) {
     variableAmount: false,
     paidNow: false,
     paidAt: today,
+    ...(photo?.prefill ?? {}),
   }));
   const [errors, setErrors] = useState({});
   const [error, setError] = useState(null);
@@ -305,6 +310,15 @@ function EntryForm({ initial }) {
       const body = { ...v, id: initial?.id, scope, requestKey, endDate: v.endDate || null, competenceDate: v.competenceDate || v.dueDate };
       const res = await api(`/api/finance?action=${editing ? "entry-update" : "entry-save"}`, { body });
       toast({ message: res.message });
+      if (!editing && photo?.file && res.id) {
+        try {
+          const form = new FormData();
+          form.set("file", photo.file);
+          await api(`/api/file?action=attach&entity=entry&id=${res.id}`, { form });
+        } catch (e) {
+          toast({ message: `Lançamento salvo, mas a foto não foi anexada: ${e.message}`, severity: "warning" });
+        }
+      }
       navigate(editing ? `/financeiro/${initial.id}` : `/financeiro/${res.id}`, { replace: true });
     } catch (e) {
       setError(e.message);
@@ -325,6 +339,26 @@ function EntryForm({ initial }) {
       <Stack spacing={2}>
         {error && <Alert severity="error">{error}</Alert>}
         {!editing && <DemoFill onFill={fillDemo} />}
+        {!editing && (
+          <Stack direction={{ xs: "column", sm: "row" }} spacing={1.5} sx={{ alignItems: { sm: "center" } }}>
+            <PhotoEntryButton
+              label={photo ? "Ler outra foto" : "Preencher pela foto"}
+              onConfirm={({ prefill, file }) => {
+                setPhoto({ prefill, file });
+                setV((x) => ({ ...x, ...prefill }));
+                setErrors({});
+              }}
+            />
+            <Typography variant="body2" color="text.secondary">
+              Nota, cupom, boleto, recibo ou comprovante: a IA lê e preenche o formulário.
+            </Typography>
+          </Stack>
+        )}
+        {photo && (
+          <Alert severity="info">
+            Preenchido pela leitura da foto. Confira os dados antes de salvar{photo.file ? ": a foto fica anexada ao lançamento" : ""}.
+          </Alert>
+        )}
         {initial?.purchaseId && <Alert severity="info">Esta conta veio da compra #{initial.purchaseNumber}. O valor só muda pelo pedido.</Alert>}
         <FormSection title="Lançamento">
           <Stack spacing={2}>
@@ -1171,6 +1205,7 @@ function AccountsTab({ canEdit }) {
 
 function FinanceHome() {
   const { me } = useSession();
+  const navigate = useNavigate();
   const [tab, setTab] = useTab("lancamentos");
   const [revenue, setRevenue] = useState(false);
   const [version, setVersion] = useState(0);
@@ -1191,6 +1226,7 @@ function FinanceHome() {
               <Button variant="outlined" startIcon={<AddRounded />} component={Link} to="/financeiro/novo?tipo=receita">
                 Receita
               </Button>
+              <PhotoEntryButton onConfirm={({ kind, prefill, file }) => navigate(`/financeiro/novo?tipo=${kind}`, { state: { prefill, file } })} />
               <Button variant="outlined" startIcon={<PointOfSaleRounded />} onClick={() => setRevenue(true)}>
                 Faturamento do dia
               </Button>
