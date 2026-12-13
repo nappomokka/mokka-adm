@@ -35,7 +35,7 @@ import { RegistryImport } from "./RegistryImport";
 import { NotesPanel } from "./Notes";
 import { api } from "./api";
 import { useSession } from "./App";
-import { can, formatDate, formatDateTime, formatMoney, formatNumber, moneyInput, MOVEMENT_TYPES, PRODUCT_TYPES, UNITS } from "./shared";
+import { can, formatDate, formatDateTime, formatMoney, formatNcm, formatNumber, moneyInput, MOVEMENT_TYPES, PRODUCT_TYPES, UNITS } from "./shared";
 import { MovementDialog, ReverseMovementDialog } from "./Stock";
 import {
   categoryOptions,
@@ -229,13 +229,13 @@ function ProductList() {
 /* ---------- Formulário ---------- */
 
 const DEMO_PRODUCTS = [
-  { name: "Camarão cinza limpo", brand: "Pescados do Porto", unit: "kg", purchaseUnit: "cx", factor: 2, cost: [69, 89], sale: null, type: "insumo" },
-  { name: "Azeite extra virgem 500 ml", brand: "Gallo", unit: "gf", purchaseUnit: "cx", factor: 6, cost: [28, 36], sale: null, type: "insumo" },
-  { name: "Cerveja IPA long neck 355 ml", brand: "Praya", unit: "un", purchaseUnit: "cx", factor: 24, cost: [7, 9], sale: [18, 24], type: "revenda" },
-  { name: "Queijo parmesão ralado", brand: "Tirolez", unit: "kg", purchaseUnit: "pct", factor: 1, cost: [62, 78], sale: null, type: "insumo" },
-  { name: "Água tônica lata 350 ml", brand: "Schweppes", unit: "un", purchaseUnit: "pct", factor: 12, cost: [3, 4.5], sale: [8, 10], type: "revenda" },
-  { name: "Arroz arbóreo 1 kg", brand: "Paganini", unit: "kg", purchaseUnit: "cx", factor: 10, cost: [24, 32], sale: null, type: "insumo" },
-  { name: "Guardanapo de papel 24x24", brand: "Snob", unit: "pct", purchaseUnit: "cx", factor: 20, cost: [4, 6], sale: null, type: "consumo" },
+  { name: "Camarão cinza limpo", ncm: "03061719", brand: "Pescados do Porto", unit: "kg", purchaseUnit: "cx", factor: 2, cost: [69, 89], sale: null, type: "insumo" },
+  { name: "Azeite extra virgem 500 ml", ncm: "15092000", brand: "Gallo", unit: "gf", purchaseUnit: "cx", factor: 6, cost: [28, 36], sale: null, type: "insumo" },
+  { name: "Cerveja IPA long neck 355 ml", ncm: "22030000", brand: "Praya", unit: "un", purchaseUnit: "cx", factor: 24, cost: [7, 9], sale: [18, 24], type: "revenda" },
+  { name: "Queijo parmesão ralado", ncm: "04062000", brand: "Tirolez", unit: "kg", purchaseUnit: "pct", factor: 1, cost: [62, 78], sale: null, type: "insumo" },
+  { name: "Água tônica lata 350 ml", ncm: "22021000", brand: "Schweppes", unit: "un", purchaseUnit: "pct", factor: 12, cost: [3, 4.5], sale: [8, 10], type: "revenda" },
+  { name: "Arroz arbóreo 1 kg", ncm: "10063021", brand: "Paganini", unit: "kg", purchaseUnit: "cx", factor: 10, cost: [24, 32], sale: null, type: "insumo" },
+  { name: "Guardanapo de papel 24x24", ncm: "48183000", brand: "Snob", unit: "pct", purchaseUnit: "cx", factor: 20, cost: [4, 6], sale: null, type: "consumo" },
 ];
 
 function ProductForm({ initial }) {
@@ -249,6 +249,7 @@ function ProductForm({ initial }) {
     sku: initial?.sku ?? "",
     categoryId: initial?.categoryId ?? "",
     brand: initial?.brand ?? params.get("marca") ?? "",
+    ncm: initial?.ncm ? formatNcm(initial.ncm) : "",
     description: initial?.description ?? "",
     status: initial?.status ?? "ativo",
     unit: initial?.unit ?? "un",
@@ -285,6 +286,7 @@ function ProductForm({ initial }) {
       ...x,
       name: d.name,
       brand: d.brand,
+      ncm: formatNcm(d.ncm),
       type: d.type,
       sku: `DEMO-${demoInt(1000, 9999)}`,
       categoryId: demoPick(cats)?.id ?? "",
@@ -319,7 +321,7 @@ function ProductForm({ initial }) {
         if (!initial?.id) setExisting({ id: g.productId, name: g.name });
         return toast({ message: `Este código já é do produto ${g.name}.`, severity: "warning" });
       }
-      setV((x) => ({ ...x, name: x.name || g.name, brand: x.brand || g.brand || "" }));
+      setV((x) => ({ ...x, name: x.name || g.name, brand: x.brand || g.brand || "", ncm: x.ncm || (g.ncm ? formatNcm(g.ncm) : "") }));
       toast({ message: `Dados encontrados (${g.source}): ${g.name}` });
     } catch (e) {
       toast({ message: e.message, severity: "error" });
@@ -347,6 +349,7 @@ function ProductForm({ initial }) {
         ...x,
         name: p.name ?? x.name,
         brand: p.brand ?? x.brand,
+        ncm: p.ncm ? formatNcm(p.ncm) : x.ncm,
         type: p.type ?? x.type,
         unit: p.unit ?? x.unit,
         purchaseUnit: p.purchaseUnit ?? "",
@@ -501,6 +504,15 @@ function ProductForm({ initial }) {
             </TextField>
             <TextField label="SKU / código interno" value={v.sku} onChange={set("sku")} {...err("sku")} />
             <TextField label="Marca" value={v.brand} onChange={set("brand")} />
+            <TextField
+              label="NCM"
+              placeholder="0000.00.00"
+              value={v.ncm}
+              onChange={(e) => setV((x) => ({ ...x, ncm: formatNcm(e.target.value) }))}
+              slotProps={{ htmlInput: { inputMode: "numeric" } }}
+              error={Boolean(errors.ncm)}
+              helperText={errors.ncm ?? "Classificação fiscal da nota, 8 números"}
+            />
             <TextField select label="Situação" value={v.status} onChange={set("status")}>
               <MenuItem value="ativo">Ativo</MenuItem>
               <MenuItem value="inativo">Inativo</MenuItem>
@@ -709,7 +721,7 @@ function ProductDetail() {
     <>
       <PageHeader
         title={p.name}
-        subtitle={[PRODUCT_TYPES[p.type], p.categoryName, p.brand, p.sku && `SKU ${p.sku}`].filter(Boolean).join(" · ")}
+        subtitle={[PRODUCT_TYPES[p.type], p.categoryName, p.brand, p.sku && `SKU ${p.sku}`, p.ncm && `NCM ${formatNcm(p.ncm)}`].filter(Boolean).join(" · ")}
         actions={
           <>
             {canStock && p.status === "ativo" && (

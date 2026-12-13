@@ -19,7 +19,7 @@ import { aiRead, ReadingDialog, useAiStatus } from "./AiRead";
 import { parseNfe } from "./NfeImport";
 import { api } from "./api";
 import { useSession } from "./App";
-import { can, formatDocument, formatMoney, isValidGtin, PRODUCT_TYPES, round2, round4, UNITS, unitFromInvoice } from "./shared";
+import { can, formatDocument, formatMoney, formatNcm, isValidGtin, PRODUCT_TYPES, round2, round4, UNITS, unitFromInvoice } from "./shared";
 import { FormSection, PageHeader, reloadOptions, Section, useToast } from "./ui";
 import { xlsxToText } from "./xlsx";
 
@@ -50,6 +50,7 @@ function fromXml(note) {
         conversionFactor: purchaseUnit && purchaseUnit !== unit ? factor : 1,
         barcode: code,
         supplierCode: it.code || null,
+        ncm: /^\d{8}$/.test(String(it.ncm ?? "")) ? it.ncm : null,
         supplierRef: "f1",
         purchasePrice: num(it.vUnCom) > 0 ? round2(num(it.vUnCom)) : null,
         salePrice: null,
@@ -376,6 +377,7 @@ export function RegistryImport() {
                           p.brand,
                           p.purchaseUnit ? `${UNITS[p.purchaseUnit] ?? p.purchaseUnit} com ${String(p.conversionFactor).replace(".", ",")} ${p.unit}` : null,
                           p.barcode ? `EAN ${p.barcode}` : null,
+                          p.ncm ? `NCM ${formatNcm(p.ncm)}` : null,
                           p.supplierRef && supName(p.supplierRef),
                           p.purchasePrice ? `compra ${formatMoney(p.purchasePrice)}` : null,
                           p.salePrice ? `venda ${formatMoney(p.salePrice)}` : null,

@@ -182,9 +182,9 @@ export async function importNote(db, ctx, note, opts, helpers) {
       const type = ["revenda", "insumo", "consumo"].includes(d.type) ? d.type : "insumo";
       const name = String(d.name ?? "").trim().slice(0, 160) || titleCase(it.name);
       product = await db.one(
-        `insert into products (company_id, name, type, unit, purchase_unit, conversion_factor, default_location_id, description)
+        `insert into products (company_id, name, type, unit, purchase_unit, conversion_factor, default_location_id, ncm)
          values ($1,$2,$3,$4,$5,$6,$7,$8) returning *`,
-        [ctx.companyId, name, type, unit, purchaseUnit, it.factor > 0 ? it.factor : 1, location?.id ?? null, it.ncm ? `NCM ${it.ncm}` : null],
+        [ctx.companyId, name, type, unit, purchaseUnit, it.factor > 0 ? it.factor : 1, location?.id ?? null, /^\d{8}$/.test(String(it.ncm ?? "")) ? it.ncm : null],
       );
       createdProducts += 1;
     }

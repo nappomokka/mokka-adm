@@ -806,3 +806,11 @@ export function unitFromInvoice(u) {
   if (/^(DZ|DUZIA)/.test(s)) return "dz";
   return "un";
 }
+
+/** NCM com pontos: 22030000 → 2203.00.00 (aceita o que vier digitado). */
+export function formatNcm(value) {
+  const d = String(value ?? "").replace(/\D/g, "").slice(0, 8);
+  if (d.length <= 4) return d;
+  if (d.length <= 6) return `${d.slice(0, 4)}.${d.slice(4)}`;
+  return `${d.slice(0, 4)}.${d.slice(4, 6)}.${d.slice(6)}`;
+}

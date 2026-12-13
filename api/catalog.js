@@ -203,6 +203,12 @@ function parseProduct(body) {
     sku: f.text("sku", { max: 40 }),
     category_id: f.id("categoryId", { label: "Categoria" }),
     brand: f.text("brand", { max: 80 }),
+    ncm: (() => {
+      const d = String(body.ncm ?? "").replace(/\D/g, "");
+      if (!d) return null;
+      if (d.length !== 8) return f.fail("ncm", "O NCM tem 8 números");
+      return d;
+    })(),
     description: f.text("description", { max: 1000 }),
     status: f.oneOf("status", ["ativo", "inativo"], { fallback: "ativo" }),
     unit: f.oneOf("unit", Object.keys(UNITS), { required: true, label: "Unidade" }),
@@ -289,6 +295,7 @@ async function productDetail(ctx, id) {
       categoryId: p.category_id ?? "",
       categoryName: p.category_name,
       brand: p.brand ?? "",
+      ncm: p.ncm ?? "",
       description: p.description ?? "",
       status: p.status,
       unit: p.unit,
@@ -627,6 +634,7 @@ export const { GET, POST } = route({
           let productId = null;
           if (x.action === "vincular" && x.existingId) {
             productId = (await owned(db, "products", requireUuid(x.existingId, "Produto"), ctx.companyId, "Produto")).id;
+            if (/^\d{8}$/.test(onlyDigits(x.ncm ?? ""))) await db.query("update products set ncm = coalesce(ncm, $2) where id = $1", [productId, onlyDigits(x.ncm)]);
             out.vinculados++;
           } else {
             const name = txt(x.name, 160);
@@ -634,8 +642,8 @@ export const { GET, POST } = route({
             const unit = UNITS[x.unit] ? x.unit : "un";
             const purchaseUnit = UNITS[x.purchaseUnit] && x.purchaseUnit !== unit ? x.purchaseUnit : null;
             const r = await db.one(
-              `insert into products (company_id, name, type, unit, purchase_unit, conversion_factor, brand, category_id, sale_price, last_cost, description)
-               values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning id`,
+              `insert into products (company_id, name, type, unit, purchase_unit, conversion_factor, brand, category_id, sale_price, last_cost, description, ncm)
+               values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) returning id`,
               [
                 ctx.companyId,
                 name,
@@ -648,6 +656,7 @@ export const { GET, POST } = route({
                 num(x.salePrice),
                 num(x.purchasePrice) ? num(x.purchasePrice) / (purchaseUnit ? (num(x.conversionFactor) ?? 1) : 1) : null,
                 "Cadastrado pela importação de produtos.",
+                /^\d{8}$/.test(onlyDigits(x.ncm ?? "")) ? onlyDigits(x.ncm) : null,
               ],
             );
             productId = r.id;

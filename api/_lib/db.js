@@ -49,7 +49,7 @@ export class DbNotConfigured extends Error {
 }
 
 // Versão do esquema. Ao mudar o SQL abaixo, some 1 e escreva a alteração em MIGRATIONS.
-const SCHEMA_VERSION = 6;
+const SCHEMA_VERSION = 8;
 
 const SCHEMA = `
 create table if not exists users (
@@ -671,6 +671,11 @@ create table if not exists app_settings (
   mime text,
   updated_at timestamptz not null default now()
 );
+`,
+  // (7 não é usada: ficou reservada por uma versão descartada.)
+  // NCM do produto (classificação fiscal, 8 números).
+  8: `
+alter table products add column if not exists ncm text;
 `,
 };
 
